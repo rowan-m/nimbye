@@ -29,7 +29,7 @@
   },
   "dependencies": {
     "@atproto/api": "^0.32.11",
-    "@atproto/oauth-client-browser": "^0.5.20",
+    "@atproto/oauth-client-browser": "^0.5.22",
     "actor-typeahead": "^0.1.2"
   },
   "devDependencies": {
