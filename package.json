@@ -28,7 +28,7 @@
     "core-js@3.51.0": true
   },
   "dependencies": {
-    "@atproto/api": "^0.34.2",
+    "@atproto/api": "^0.34.3",
     "@atproto/oauth-client-browser": "^0.6.1",
     "actor-typeahead": "^0.1.2"
   },
