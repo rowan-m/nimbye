@@ -586,7 +586,7 @@ async function enrichProfiles({
   await progress(0, totalTargets, 'Fetching profile statistics...', {
     step: syncStep('profiles'),
   });
-  const indexByDid = new Map(followingsList.map((f, idx) => [f.did, idx]));
+  const indexByItem = new Map(followingsList.map((f, idx) => [f, idx]));
   const batchSize = 25;
   for (let i = 0; i < totalTargets; i += batchSize) {
     checkAborted();
@@ -639,11 +639,11 @@ async function enrichProfiles({
 
     const dirtyIndices = [];
     for (const f of batch) {
-      const idx = indexByDid.get(f.did);
+      const idx = indexByItem.get(f);
       if (idx !== undefined) dirtyIndices.push(idx);
     }
     syncCache.markFollowingsDirty(userDid, dirtyIndices);
-    await save({ followings: followingsList }, { dirtyIndices });
+    await save({ followings: followingsList }, { dirtyIndices: [] });
     if (onUpdate) onUpdate();
   }
 }
@@ -668,9 +668,9 @@ async function enrichActivityAndMutuals({
   });
   if (onUpdate) onUpdate();
 
-  const indexByDid = new Map(followingsList.map((f, idx) => [f.did, idx]));
+  const indexByItem = new Map(followingsList.map((f, idx) => [f, idx]));
   const markDirty = (f) => {
-    const idx = indexByDid.get(f?.did);
+    const idx = indexByItem.get(f);
     if (idx !== undefined) syncCache.markFollowingsDirty(userDid, [idx]);
   };
 

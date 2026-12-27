@@ -30,6 +30,12 @@ export const FOLLOWINGS_CHUNK_SIZE = 250;
 /** Writes to IndexedDB are coalesced to at most one per entry in this window. */
 const PERSIST_INTERVAL_MS = 1000;
 
+/**
+ * Grace period when an IndexedDB upgrade is blocked by an older tab before falling back
+ * to in-memory storage instead of hanging startup indefinitely.
+ */
+const OPEN_BLOCKED_TIMEOUT_MS = 2000;
+
 function migrate(entry) {
   if (!entry || entry.schemaVersion === CACHE_SCHEMA_VERSION) return entry;
   return { ...entry, schemaVersion: CACHE_SCHEMA_VERSION };
@@ -70,6 +76,7 @@ export class UserSyncCache {
     localStorage: storage,
     persistIntervalMs,
     chunkSize,
+    openBlockedTimeoutMs,
   } = {}) {
     this.store = new Map(); // In-memory fallback (used for Node environment and active browser sessions)
     this.dbName = 'NimbyeCache';
@@ -78,9 +85,12 @@ export class UserSyncCache {
     this.chunksStoreName = 'user_sync_chunks';
     this.chunkSize =
       Number.isInteger(chunkSize) && chunkSize > 0 ? chunkSize : FOLLOWINGS_CHUNK_SIZE;
+    this.openBlockedTimeoutMs = openBlockedTimeoutMs ?? OPEN_BLOCKED_TIMEOUT_MS;
     this.dbPromise = null;
+    this.activeDb = null;
     this.pendingWrites = new Map(); // did -> timer id for a scheduled IndexedDB write
     this.inFlightPersists = new Map(); // did -> serialized IndexedDB write/clear promise
+    this.inFlightLoads = new Map(); // did -> { epoch, promise } deduplicating concurrent cold get()s
     this.lastWriteAt = new Map(); // did -> time of the last IndexedDB write
     this.dirtyChunks = new Map(); // did -> Set<chunkIndex> pending write
     this.allChunksDirty = new Set(); // dids requiring a full chunk rewrite (replace/shrink/v1 migration)
@@ -115,6 +125,10 @@ export class UserSyncCache {
     return { lower, upper, lowerOpen: false, upperOpen: false };
   }
 
+  _hasDirtyChunks(did) {
+    return this.allChunksDirty.has(did) || (this.dirtyChunks.get(did)?.size ?? 0) > 0;
+  }
+
   _markAllChunksDirty(did) {
     this.allChunksDirty.add(did);
     this.dirtyChunks.delete(did);
@@ -122,20 +136,27 @@ export class UserSyncCache {
 
   /**
    * Marks the chunks covering the given following array indices as dirty so the next persist
-   * writes only those chunks instead of structured-cloning the full list.
+   * writes only those chunks instead of structured-cloning the full list. Schedules a
+   * coalesced persist when at least one valid index is marked.
    */
   markFollowingsDirty(did, indices) {
-    if (this.allChunksDirty.has(did)) return;
     const entry = this.store.get(did);
     const len = entry?.followings?.length ?? 0;
     let dirtySet = this.dirtyChunks.get(did);
+    let marked = false;
     for (const idx of indices) {
       if (!Number.isInteger(idx) || idx < 0 || idx >= len) continue;
-      if (!dirtySet) {
-        dirtySet = new Set();
-        this.dirtyChunks.set(did, dirtySet);
+      marked = true;
+      if (!this.allChunksDirty.has(did)) {
+        if (!dirtySet) {
+          dirtySet = new Set();
+          this.dirtyChunks.set(did, dirtySet);
+        }
+        dirtySet.add(Math.floor(idx / this.chunkSize));
       }
-      dirtySet.add(Math.floor(idx / this.chunkSize));
+    }
+    if (marked) {
+      this._schedulePersist(did);
     }
   }
 
@@ -170,8 +191,58 @@ export class UserSyncCache {
   _openDB() {
     return new Promise((resolve, reject) => {
       const request = this.idb.open(this.dbName, this.dbVersion);
+      let settled = false;
+      let blockedTimer = null;
+
+      const clearBlockedTimer = () => {
+        if (blockedTimer !== null) {
+          clearTimeout(blockedTimer);
+          blockedTimer = null;
+        }
+      };
+
+      const finish = (db) => {
+        clearBlockedTimer();
+        if (settled) {
+          // Opened after our blocked grace timeout already rejected; close to avoid leaking.
+          db?.close?.();
+          return;
+        }
+        settled = true;
+        this.activeDb = db;
+        const detachIfCurrent = () => {
+          if (this.activeDb === db) {
+            this.activeDb = null;
+            this.dbPromise = null;
+          }
+        };
+        db.onversionchange = () => {
+          db.close?.();
+          detachIfCurrent();
+        };
+        db.onclose = () => {
+          detachIfCurrent();
+        };
+        resolve(db);
+      };
+
+      const fail = (err) => {
+        clearBlockedTimer();
+        if (settled) return;
+        settled = true;
+        reject(err);
+      };
+
+      request.onblocked = () => {
+        if (settled || blockedTimer !== null) return;
+        blockedTimer = setTimeout(() => {
+          blockedTimer = null;
+          fail(new Error('IndexedDB open blocked by another tab'));
+        }, this.openBlockedTimeoutMs);
+      };
 
       request.onupgradeneeded = (e) => {
+        clearBlockedTimer();
         const db = e.target.result;
         if (!db.objectStoreNames.contains(this.storeName)) {
           db.createObjectStore(this.storeName);
@@ -181,18 +252,11 @@ export class UserSyncCache {
         }
       };
 
-      request.onsuccess = (e) => {
-        const db = e.target.result;
-        db.onversionchange = () => {
-          db.close?.();
-          this.dbPromise = null;
-        };
-        resolve(db);
-      };
+      request.onsuccess = (e) => finish(e.target.result);
 
       request.onerror = (e) => {
         console.error('IndexedDB open error:', e.target.error);
-        reject(e.target.error);
+        fail(e.target.error);
       };
     });
   }
@@ -303,20 +367,38 @@ export class UserSyncCache {
     }
 
     const epoch = this.clearEpoch.get(did) ?? 0;
-    try {
-      const loaded = await this._readEntryFromDB(did);
-      if ((this.clearEpoch.get(did) ?? 0) !== epoch) {
+    const existingLoad = this.inFlightLoads.get(did);
+    if (existingLoad && existingLoad.epoch === epoch) {
+      return existingLoad.promise;
+    }
+
+    const loadPromise = (async () => {
+      try {
+        const loaded = await this._readEntryFromDB(did);
+        if ((this.clearEpoch.get(did) ?? 0) !== epoch) {
+          return this._getMemoryFallback(did);
+        }
+        // Preserve newer state if another caller populated this.store while reading from DB.
+        if (this.store.has(did)) {
+          return this.store.get(did);
+        }
+        if (loaded) {
+          return this._applyLoadedEntry(did, loaded);
+        }
+        this.persistedChunkCounts.set(did, 0);
+        return this._getMemoryFallback(did);
+      } catch (err) {
+        console.warn('Fallback to in-memory cache due to IndexedDB get failure:', err);
         return this._getMemoryFallback(did);
       }
-      if (loaded) {
-        return this._applyLoadedEntry(did, loaded);
+    })().finally(() => {
+      if (this.inFlightLoads.get(did)?.promise === loadPromise) {
+        this.inFlightLoads.delete(did);
       }
-      this.persistedChunkCounts.set(did, 0);
-      return this._getMemoryFallback(did);
-    } catch (err) {
-      console.warn('Fallback to in-memory cache due to IndexedDB get failure:', err);
-      return this._getMemoryFallback(did);
-    }
+    });
+
+    this.inFlightLoads.set(did, { epoch, promise: loadPromise });
+    return loadPromise;
   }
 
   _loadLockedFromStorage(did) {
@@ -403,9 +485,10 @@ export class UserSyncCache {
     this.lastKnownLengths.set(did, nextFollowings.length);
 
     const hasFollowings = data.followings !== undefined;
+    const replacedFollowings = hasFollowings && nextFollowings !== current.followings;
     const hasHints = dirtyIndices !== undefined || dirtyDids !== undefined;
 
-    if (nextFollowings.length !== prevLength) {
+    if (nextFollowings.length !== prevLength || replacedFollowings) {
       this._markAllChunksDirty(did);
     } else if (hasHints) {
       if (dirtyIndices !== undefined) {
@@ -471,10 +554,16 @@ export class UserSyncCache {
       const followings = Array.isArray(entry.followings) ? entry.followings : [];
       const chunkCount = Math.ceil(followings.length / this.chunkSize);
       const prevPersisted = this.persistedChunkCounts.get(did);
+      const lengthChanged =
+        this.lastKnownLengths.has(did) && followings.length !== this.lastKnownLengths.get(did);
+      this.lastKnownLengths.set(did, followings.length);
 
       // Snapshot dirty state immediately before opening the transaction so mutations arriving
       // while the transaction is in flight accumulate for the next persist.
-      writeAll = this.allChunksDirty.has(did) || (prevPersisted === undefined && chunkCount > 0);
+      writeAll =
+        this.allChunksDirty.has(did) ||
+        lengthChanged ||
+        (prevPersisted === undefined && chunkCount > 0);
       const pendingSet = this.dirtyChunks.get(did);
       if (writeAll) {
         chunksToWrite = Array.from({ length: chunkCount }, (_, i) => i);
@@ -555,24 +644,41 @@ export class UserSyncCache {
     if (current) this.store.set(did, { ...current, ...data });
   }
 
-  /** Writes any pending change for this entry to IndexedDB now and awaits commit. */
+  /** Writes any pending or restored dirty change for this entry to IndexedDB now and awaits commit. */
   async flush(did) {
-    while (this.pendingWrites.has(did) || this.inFlightPersists.has(did)) {
-      const inFlight = this.inFlightPersists.get(did);
-      if (inFlight) {
-        await inFlight;
+    let attemptedPersist = false;
+    for (;;) {
+      while (this.pendingWrites.has(did) || this.inFlightPersists.has(did)) {
+        const inFlight = this.inFlightPersists.get(did);
+        if (inFlight) {
+          await inFlight;
+        }
+        const timer = this.pendingWrites.get(did);
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          this.pendingWrites.delete(did);
+          attemptedPersist = true;
+          await this._persist(did);
+        }
       }
-      const timer = this.pendingWrites.get(did);
-      if (timer !== undefined) {
-        clearTimeout(timer);
-        this.pendingWrites.delete(did);
+      if (!attemptedPersist && this.idb && this.store.has(did) && this._hasDirtyChunks(did)) {
+        attemptedPersist = true;
         await this._persist(did);
+        continue;
       }
+      return;
     }
   }
 
   flushAll() {
-    const dids = new Set([...this.pendingWrites.keys(), ...this.inFlightPersists.keys()]);
+    const dids = new Set([
+      ...this.pendingWrites.keys(),
+      ...this.inFlightPersists.keys(),
+      ...this.allChunksDirty,
+    ]);
+    for (const [did, chunks] of this.dirtyChunks.entries()) {
+      if (chunks.size > 0) dids.add(did);
+    }
     return Promise.all([...dids].map((did) => this.flush(did)));
   }
 
@@ -582,8 +688,19 @@ export class UserSyncCache {
    */
   async reload(did) {
     if (!this.idb) return this.get(did);
+    const epoch = this.clearEpoch.get(did) ?? 0;
     try {
+      const inFlight = this.inFlightPersists.get(did);
+      if (inFlight) {
+        await inFlight;
+      }
+      if ((this.clearEpoch.get(did) ?? 0) !== epoch) {
+        return this._getMemoryFallback(did);
+      }
       const loaded = await this._readEntryFromDB(did);
+      if ((this.clearEpoch.get(did) ?? 0) !== epoch) {
+        return this._getMemoryFallback(did);
+      }
       if (loaded) {
         return this._applyLoadedEntry(did, loaded);
       }
@@ -650,6 +767,7 @@ export class UserSyncCache {
     this.clearEpoch.set(did, (this.clearEpoch.get(did) ?? 0) + 1);
     clearTimeout(this.pendingWrites.get(did));
     this.pendingWrites.delete(did);
+    this.inFlightLoads.delete(did);
     this.dirtyChunks.delete(did);
     this.allChunksDirty.delete(did);
     this.persistedChunkCounts.set(did, 0);

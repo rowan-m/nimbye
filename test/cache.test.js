@@ -165,6 +165,7 @@ function createFakeObjectStore(name, getStore, queueRequest, putLog, deleteLog) 
  */
 function createFakeIndexedDB({
   failOpenOnce = false,
+  blockOpenOnce = false,
   initialVersion = 0,
   seedMeta = null,
   seedChunks = null,
@@ -172,8 +173,12 @@ function createFakeIndexedDB({
   const stores = new Map();
   let currentVersion = initialVersion;
   let openAttempts = 0;
+  let closeCount = 0;
   let failNextWrite = false;
+  let failAllWrites = false;
   let txQueue = Promise.resolve();
+  let blockedOpenController = null;
+  let readGate = null;
   const openVersions = [];
   const putLog = [];
   const deleteLog = [];
@@ -205,7 +210,11 @@ function createFakeIndexedDB({
   }
 
   const db = {
-    close: () => {},
+    onversionchange: null,
+    onclose: null,
+    close: () => {
+      closeCount++;
+    },
     objectStoreNames: {
       contains: (name) => stores.has(name),
     },
@@ -217,8 +226,8 @@ function createFakeIndexedDB({
       for (const name of storeNames) getStoreMap(name);
       txLog.push({ storeNames: [...storeNames], mode });
 
-      const shouldFail = mode === 'readwrite' && failNextWrite;
-      if (shouldFail) failNextWrite = false;
+      const shouldFail = mode === 'readwrite' && (failAllWrites || failNextWrite);
+      if (mode === 'readwrite' && failNextWrite) failNextWrite = false;
 
       let workingStores = null;
       const pendingOps = [];
@@ -244,18 +253,23 @@ function createFakeIndexedDB({
 
       // Serialize transactions just like real IndexedDB so concurrent flushAll() calls
       // snapshot the latest committed state and never clobber one another.
-      txQueue = txQueue.then(() => {
+      const gateForThisRead = mode === 'readonly' ? readGate : null;
+      if (gateForThisRead) readGate = null;
+
+      txQueue = txQueue.then(async () => {
         workingStores = new Map();
         for (const name of storeNames) {
-          if (mode === 'readwrite') {
-            const copy = new Map();
-            for (const [sk, entry] of getStoreMap(name).entries()) {
-              copy.set(sk, { key: entry.key, value: cloneRecord(entry.value) });
-            }
-            workingStores.set(name, copy);
-          } else {
-            workingStores.set(name, getStoreMap(name));
+          // Snapshot store at transaction start for atomic rollback (readwrite) and
+          // consistent pre-clear snapshots during paused readonly tests.
+          const copy = new Map();
+          for (const [sk, entry] of getStoreMap(name).entries()) {
+            copy.set(sk, { key: entry.key, value: cloneRecord(entry.value) });
           }
+          workingStores.set(name, copy);
+        }
+
+        if (gateForThisRead) {
+          await gateForThisRead.promise;
         }
 
         if (shouldFail) {
@@ -278,6 +292,19 @@ function createFakeIndexedDB({
       return tx;
     },
   };
+
+  function finishOpenRequest(req, requestedVersion) {
+    if (requestedVersion > currentVersion) {
+      const oldVersion = currentVersion;
+      currentVersion = requestedVersion;
+      req.onupgradeneeded?.({
+        oldVersion,
+        newVersion: requestedVersion,
+        target: { result: db },
+      });
+    }
+    req.onsuccess?.({ target: { result: db } });
+  }
 
   return {
     keyRange: FakeIDBKeyRange,
@@ -308,6 +335,28 @@ function createFakeIndexedDB({
     setFailNextWrite: (val) => {
       failNextWrite = val;
     },
+    setFailAllWrites: (val) => {
+      failAllWrites = val;
+    },
+    pauseNextRead: () => {
+      let release;
+      const promise = new Promise((r) => {
+        release = r;
+      });
+      readGate = { promise };
+      return release;
+    },
+    unblockOpen: () => {
+      const ctrl = blockedOpenController;
+      blockedOpenController = null;
+      ctrl?.();
+    },
+    simulateUnexpectedClose: () => {
+      db.onclose?.();
+    },
+    get closeCount() {
+      return closeCount;
+    },
     get openAttempts() {
       return openAttempts;
     },
@@ -317,22 +366,18 @@ function createFakeIndexedDB({
     open: (_name, requestedVersion = 1) => {
       openAttempts++;
       openVersions.push(requestedVersion);
-      const req = { onupgradeneeded: null, onsuccess: null, onerror: null };
+      const req = { onblocked: null, onupgradeneeded: null, onsuccess: null, onerror: null };
       Promise.resolve().then(() => {
         if (failOpenOnce && openAttempts === 1) {
           req.onerror?.({ target: { error: new Error('IDB open failed') } });
           return;
         }
-        if (requestedVersion > currentVersion) {
-          const oldVersion = currentVersion;
-          currentVersion = requestedVersion;
-          req.onupgradeneeded?.({
-            oldVersion,
-            newVersion: requestedVersion,
-            target: { result: db },
-          });
+        if (blockOpenOnce && openAttempts === 1) {
+          blockedOpenController = () => finishOpenRequest(req, requestedVersion);
+          req.onblocked?.({ target: req });
+          return;
         }
-        req.onsuccess?.({ target: { result: db } });
+        finishOpenRequest(req, requestedVersion);
       });
       return req;
     },
@@ -913,4 +958,335 @@ test('UserSyncCache IndexedDB chunking, dirty writes, migration, and isolation',
     assert.strictEqual(recovered.status, 'completed');
     assert.strictEqual(idb.openAttempts, 2);
   });
+
+  await t.test(
+    'falls back to memory when IndexedDB upgrade is blocked and closes late connections',
+    async () => {
+      const idb = createFakeIndexedDB({ blockOpenOnce: true, initialVersion: 1 });
+      const cache = new UserSyncCache({
+        indexedDB: idb,
+        keyRange: idb.keyRange,
+        openBlockedTimeoutMs: 25,
+        persistIntervalMs: 5000,
+      });
+      const did = 'did:plc:blocked';
+
+      // Permanently blocked upgrade rejects after grace period and falls back to memory.
+      const fallback = await cache.get(did);
+      assert.strictEqual(fallback.status, 'idle');
+      assert.strictEqual(idb.openAttempts, 1);
+
+      // If the blocked request later unblocks and fires onsuccess, the stale handle is closed.
+      idb.unblockOpen();
+      assert.strictEqual(idb.closeCount, 1);
+
+      // Next cold get retries opening cleanly and succeeds.
+      cache.store.delete(did);
+      idb.setMetaRecord(did, {
+        status: 'completed',
+        progress: { total: 1, processed: 1 },
+        followings: [],
+      });
+      const recovered = await cache.get(did);
+      assert.strictEqual(recovered.status, 'completed');
+      assert.strictEqual(idb.openAttempts, 2);
+    },
+  );
+
+  await t.test('succeeds when a transient IndexedDB onblocked clears before timeout', async () => {
+    const idb = createFakeIndexedDB({ blockOpenOnce: true, initialVersion: 1 });
+    const did = 'did:plc:transient-block';
+    idb.setMetaRecord(did, {
+      status: 'completed',
+      progress: { total: 1, processed: 1 },
+      followings: makeFollowings(2),
+    });
+    const cache = new UserSyncCache({
+      indexedDB: idb,
+      keyRange: idb.keyRange,
+      openBlockedTimeoutMs: 200,
+      persistIntervalMs: 5000,
+    });
+
+    const loadPromise = cache.get(did);
+    setTimeout(() => idb.unblockOpen(), 10);
+    const loaded = await loadPromise;
+    assert.strictEqual(loaded.status, 'completed');
+    assert.strictEqual(loaded.followings.length, 2);
+    assert.strictEqual(idb.closeCount, 0);
+  });
+
+  await t.test(
+    'recovers automatically when browser forcibly closes IndexedDB (onclose)',
+    async () => {
+      const idb = createFakeIndexedDB();
+      const cache = new UserSyncCache({
+        indexedDB: idb,
+        keyRange: idb.keyRange,
+        persistIntervalMs: 5000,
+      });
+      const did = 'did:plc:onclose';
+
+      await cache.set(did, { status: 'enriching', followings: makeFollowings(10) });
+      await cache.flush(did);
+      assert.strictEqual(idb.openAttempts, 1);
+
+      // Simulate browser storage eviction firing db.onclose.
+      idb.simulateUnexpectedClose();
+      assert.strictEqual(cache.dbPromise, null);
+
+      // Next persist transparently reopens the database.
+      await cache.set(did, { status: 'completed' });
+      await cache.flush(did);
+      assert.strictEqual(idb.openAttempts, 2);
+      assert.strictEqual(idb.getMetaRecord(did).status, 'completed');
+    },
+  );
+
+  await t.test(
+    'markFollowingsDirty schedules persistence and flushAll persists marked chunks',
+    async () => {
+      const idb = createFakeIndexedDB();
+      const cache = new UserSyncCache({
+        indexedDB: idb,
+        keyRange: idb.keyRange,
+        persistIntervalMs: 5000,
+      });
+      const did = 'did:plc:mark-dirty';
+      const followings = makeFollowings(520);
+
+      await cache.set(did, { status: 'enriching', followings });
+      await cache.flush(did);
+      idb.resetLogs();
+
+      // Mutate an item in chunk 1 and call markFollowingsDirty without calling set().
+      followings[260].criteria.followersCount = 54321;
+      cache.markFollowingsDirty(did, [260]);
+      assert.strictEqual(cache.pendingWrites.has(did), true);
+
+      await cache.flushAll();
+      assert.deepStrictEqual(
+        idb.putLog.filter((p) => p.store === 'user_sync_chunks').map((p) => p.key),
+        [[did, 1]],
+      );
+
+      const reloaded = await new UserSyncCache({
+        indexedDB: idb,
+        keyRange: idb.keyRange,
+      }).get(did);
+      assert.strictEqual(reloaded.followings[260].criteria.followersCount, 54321);
+    },
+  );
+
+  await t.test(
+    'flush retries restored dirty chunks after a failed write and bounds persistent failures',
+    async () => {
+      const idb = createFakeIndexedDB();
+      const cache = new UserSyncCache({
+        indexedDB: idb,
+        keyRange: idb.keyRange,
+        persistIntervalMs: 5000,
+      });
+      const did = 'did:plc:flush-retry';
+      const followings = makeFollowings(520);
+
+      await cache.set(did, { status: 'enriching', followings });
+      await cache.flush(did);
+      idb.resetLogs();
+
+      // Fail a write; flush should attempt once, restore dirty chunk 1, and exit cleanly.
+      followings[260].criteria.followersCount = 8888;
+      idb.setFailNextWrite(true);
+      await cache.set(did, { followings }, { dirtyIndices: [260] });
+      await cache.flush(did);
+      assert.strictEqual(idb.txLog.length, 1);
+      assert.strictEqual(cache.pendingWrites.has(did), false);
+
+      // Direct flush() (with no new set()) retries the restored dirty chunk 1 and succeeds.
+      idb.resetLogs();
+      await cache.flush(did);
+      assert.strictEqual(idb.txLog.length, 1);
+      assert.deepStrictEqual(
+        idb.putLog.filter((p) => p.store === 'user_sync_chunks').map((p) => p.key),
+        [[did, 1]],
+      );
+
+      // Persistent failures (e.g. QuotaExceededError) must not infinite-loop in flush().
+      idb.resetLogs();
+      followings[10].criteria.followersCount = 1234;
+      idb.setFailAllWrites(true);
+      await cache.set(did, { followings }, { dirtyIndices: [10] });
+      await cache.flush(did);
+      assert.strictEqual(idb.txLog.length, 1);
+
+      // Calling flush() again attempts at most one bounded retry and exits.
+      idb.resetLogs();
+      await cache.flush(did);
+      assert.strictEqual(idb.txLog.length, 1);
+      idb.setFailAllWrites(false);
+    },
+  );
+
+  await t.test(
+    'same-length followings array replacement with dirty hints triggers a full chunk rewrite',
+    async () => {
+      const idb = createFakeIndexedDB();
+      const cache = new UserSyncCache({
+        indexedDB: idb,
+        keyRange: idb.keyRange,
+        persistIntervalMs: 5000,
+      });
+      const did = 'did:plc:replace-same-len';
+      const original = makeFollowings(520, 'orig');
+
+      await cache.set(did, { status: 'completed', followings: original });
+      await cache.flush(did);
+      idb.resetLogs();
+
+      // Replace with a brand-new array of the exact same length while passing dirtyIndices.
+      const replaced = makeFollowings(520, 'rep');
+      await cache.set(did, { followings: replaced }, { dirtyIndices: [0] });
+      await cache.flush(did);
+
+      assert.deepStrictEqual(
+        idb.putLog.filter((p) => p.store === 'user_sync_chunks').map((p) => p.key),
+        [
+          [did, 0],
+          [did, 1],
+          [did, 2],
+        ],
+      );
+
+      // Also verify same-length replacement with dirtyDids rewrites all chunks.
+      idb.resetLogs();
+      const replacedAgain = makeFollowings(520, 'rep2');
+      await cache.set(did, { followings: replacedAgain }, { dirtyDids: ['did:plc:rep2-0'] });
+      await cache.flush(did);
+
+      assert.deepStrictEqual(
+        idb.putLog.filter((p) => p.store === 'user_sync_chunks').map((p) => p.key),
+        [
+          [did, 0],
+          [did, 1],
+          [did, 2],
+        ],
+      );
+
+      const reloaded = await new UserSyncCache({
+        indexedDB: idb,
+        keyRange: idb.keyRange,
+      }).get(did);
+      assert.strictEqual(reloaded.followings[0].did, 'did:plc:rep2-0');
+      assert.strictEqual(reloaded.followings[519].did, 'did:plc:rep2-519');
+    },
+  );
+
+  await t.test('reload racing with clear never resurrects logged-out data', async () => {
+    const idb = createFakeIndexedDB();
+    const cache = new UserSyncCache({
+      indexedDB: idb,
+      keyRange: idb.keyRange,
+      persistIntervalMs: 5000,
+    });
+    const did = 'did:plc:reload-race';
+
+    await cache.set(did, { status: 'completed', followings: makeFollowings(300) });
+    await cache.flush(did);
+
+    // Pause the reload's readonly transaction after it snapshots pre-clear DB data.
+    const releaseRead = idb.pauseNextRead();
+    const reloadPromise = cache.reload(did);
+
+    // Clear while reload is mid-flight, then allow the stale read to resolve.
+    const clearPromise = cache.clear(did);
+    releaseRead();
+
+    const [reloaded] = await Promise.all([reloadPromise, clearPromise]);
+    assert.strictEqual(reloaded.status, 'idle');
+    assert.deepStrictEqual(reloaded.followings, []);
+    assert.strictEqual((await cache.get(did)).status, 'idle');
+    assert.strictEqual(idb.hasMetaRecord(did), false);
+    assert.strictEqual(idb.getChunkEntries(did).length, 0);
+  });
+
+  await t.test(
+    'deduplicates concurrent cold get() and set() without clobbering state',
+    async () => {
+      const idb = createFakeIndexedDB();
+      const did = 'did:plc:cold-race';
+      const seeder = new UserSyncCache({
+        indexedDB: idb,
+        keyRange: idb.keyRange,
+        persistIntervalMs: 5000,
+      });
+      await seeder.set(did, { status: 'completed', followings: makeFollowings(300) });
+      await seeder.flush(did);
+
+      const cold = new UserSyncCache({
+        indexedDB: idb,
+        keyRange: idb.keyRange,
+        persistIntervalMs: 5000,
+      });
+      idb.resetLogs();
+
+      // Start a cold get() and concurrent set() while the initial DB read is paused.
+      const releaseRead = idb.pauseNextRead();
+      const getPromise = cold.get(did);
+      const setPromise = cold.set(did, { status: 'enriching', skipMutuals: true });
+      releaseRead();
+
+      const [loaded, updated] = await Promise.all([getPromise, setPromise]);
+      assert.strictEqual(idb.txLog.filter((tx) => tx.mode === 'readonly').length, 1);
+      assert.strictEqual(loaded.followings.length, 300);
+      assert.strictEqual(updated.status, 'enriching');
+      assert.strictEqual(updated.skipMutuals, true);
+      assert.strictEqual(updated.followings.length, 300);
+
+      await cold.flush(did);
+      const persisted = await new UserSyncCache({
+        indexedDB: idb,
+        keyRange: idb.keyRange,
+      }).get(did);
+      assert.strictEqual(persisted.status, 'enriching');
+      assert.strictEqual(persisted.skipMutuals, true);
+      assert.strictEqual(persisted.followings.length, 300);
+    },
+  );
+
+  await t.test(
+    'detects in-place followings shrink occurring before a scheduled persist executes',
+    async () => {
+      const idb = createFakeIndexedDB();
+      const cache = new UserSyncCache({
+        indexedDB: idb,
+        keyRange: idb.keyRange,
+        persistIntervalMs: 5000,
+      });
+      const did = 'did:plc:inplace-shrink';
+      const followings = makeFollowings(300); // 2 chunks: 250 + 50
+
+      await cache.set(did, { status: 'enriching', followings });
+      await cache.flush(did);
+      idb.resetLogs();
+
+      // Schedule a metadata-only persist, then shrink the in-memory array in place before flush.
+      await cache.set(did, { skipMutuals: true });
+      const entry = await cache.get(did);
+      entry.followings.splice(200);
+      await cache.flush(did);
+
+      assert.strictEqual(idb.getMetaRecord(did).chunkCount, 1);
+      assert.deepStrictEqual(
+        idb.getChunkEntries(did).map((c) => c.key),
+        [[did, 0]],
+      );
+      assert.strictEqual(idb.getChunkEntries(did)[0].value.length, 200);
+
+      const reloaded = await new UserSyncCache({
+        indexedDB: idb,
+        keyRange: idb.keyRange,
+      }).get(did);
+      assert.strictEqual(reloaded.followings.length, 200);
+    },
+  );
 });
