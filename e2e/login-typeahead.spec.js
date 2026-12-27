@@ -23,10 +23,7 @@ async function mockSignedOutLogin(page, { actors = DEFAULT_ACTORS, blockTypeahea
               async init() { return {}; },
               signIn(handle) {
                 (window.__signInCalls ||= []).push(handle);
-                return new Promise((_, reject) => {
-                  window.__rejectSignIn = (msg = 'Could not resolve handle') =>
-                    reject(new Error(msg));
-                });
+                return new Promise(() => {});
               },
             };
           }
@@ -175,7 +172,9 @@ test('Escape closes the dropdown without submitting, and Enter then submits type
   expect(await page.evaluate(() => window.__signInCalls)).toEqual(['rowan']);
 });
 
-test('does not submit on Enter when input is empty or during IME composition', async ({ page }) => {
+test('does not submit on Enter when input is empty, composing, repeated, modified, or disabled', async ({
+  page,
+}) => {
   await mockSignedOutLogin(page, { actors: [] });
   await page.goto('/');
 
@@ -188,23 +187,42 @@ test('does not submit on Enter when input is empty or during IME composition', a
   await expect(loginBtn).toBeEnabled();
   expect(await page.evaluate(() => window.__signInCalls || [])).toEqual([]);
 
-  // IME composition Enter must not submit a non-empty input.
   await fillAndAwaitTypeahead(page, loginHandle, 'rowan.fyi');
+
+  // IME composition (standard isComposing and Safari/WebKit keyCode 229), key repeat, and
+  // modified chords must not submit.
   await loginHandle.evaluate((el) => {
-    el.dispatchEvent(
-      new window.KeyboardEvent('keydown', {
-        key: 'Enter',
-        bubbles: true,
-        cancelable: true,
-        isComposing: true,
-      }),
-    );
+    const events = [
+      { key: 'Enter', isComposing: true },
+      { key: 'Enter', keyCode: 229, isComposing: false },
+      { key: 'Enter', repeat: true },
+    ];
+    for (const init of events) {
+      el.dispatchEvent(
+        new window.KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init }),
+      );
+    }
   });
+  await loginHandle.press('Control+Enter');
+  await loginHandle.press('Meta+Enter');
+
   await expect(loginBtn).toBeEnabled();
   expect(await page.evaluate(() => window.__signInCalls || [])).toEqual([]);
+
+  // Once connecting (input disabled), a subsequent Enter must not re-submit the form.
+  await loginHandle.press('Enter');
+  await expect(loginHandle).toBeDisabled();
+  expect(await page.evaluate(() => window.__signInCalls)).toEqual(['rowan.fyi']);
+
+  await loginHandle.evaluate((el) => {
+    el.dispatchEvent(
+      new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }),
+    );
+  });
+  expect(await page.evaluate(() => window.__signInCalls)).toEqual(['rowan.fyi']);
 });
 
-test('Enter submits once when actor-typeahead is not upgraded', async ({ page }) => {
+test('Enter submits once natively when actor-typeahead is not upgraded', async ({ page }) => {
   await mockSignedOutLogin(page, { blockTypeahead: true });
   await page.goto('/');
 
@@ -212,6 +230,17 @@ test('Enter submits once when actor-typeahead is not upgraded', async ({ page })
     Boolean(window.customElements.get('actor-typeahead')),
   );
   expect(isDefined).toBe(false);
+
+  // Spy on requestSubmit to prove the custom keydown fallback stays inactive when Enter is not prevented.
+  await page.evaluate(() => {
+    const form = document.getElementById('login-form');
+    const orig = form.requestSubmit.bind(form);
+    window.__requestSubmitCalls = 0;
+    form.requestSubmit = (...args) => {
+      window.__requestSubmitCalls++;
+      return orig(...args);
+    };
+  });
 
   const loginHandle = page.locator('#login-handle');
   const loginBtn = page.locator('#login-btn');
@@ -221,10 +250,12 @@ test('Enter submits once when actor-typeahead is not upgraded', async ({ page })
   await loginHandle.press('Enter');
   await expect(loginBtn).toBeEnabled();
   expect(await page.evaluate(() => window.__signInCalls || [])).toEqual([]);
+  expect(await page.evaluate(() => window.__requestSubmitCalls)).toBe(0);
 
-  // Filled input submits once via native form submission.
+  // Filled input submits once via native form submission, without calling requestSubmit().
   await loginHandle.fill('rowan.fyi');
   await loginHandle.press('Enter');
   await expect(loginBtn).toBeDisabled();
   expect(await page.evaluate(() => window.__signInCalls)).toEqual(['rowan.fyi']);
+  expect(await page.evaluate(() => window.__requestSubmitCalls)).toBe(0);
 });

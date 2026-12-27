@@ -59,7 +59,9 @@ export function setupSessionListeners() {
       const unchanged = loginHandle.value === valueBeforeEnter;
       valueBeforeEnter = null;
       if (
+        !loginHandle.disabled &&
         !e.isComposing &&
+        e.keyCode !== 229 &&
         !e.repeat &&
         !e.altKey &&
         !e.ctrlKey &&
