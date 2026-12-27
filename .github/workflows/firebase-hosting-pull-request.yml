@@ -25,6 +25,52 @@ jobs:
 
       - run: npm ci && npm run check && npm run build
 
+      - name: Get Playwright version
+        id: playwright-version
+        run: |
+          node --input-type=module <<'EOF'
+          import fs from 'node:fs';
+          const lock = JSON.parse(fs.readFileSync('package-lock.json', 'utf8'));
+          const version =
+            lock.packages?.['node_modules/playwright-core']?.version ??
+            lock.packages?.['node_modules/@playwright/test']?.version;
+          if (!version || !/^[0-9A-Za-z._+-]+$/.test(version)) {
+            console.error('Could not determine Playwright version from package-lock.json');
+            process.exit(1);
+          }
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `version=${version}\n`);
+          EOF
+
+      - name: Cache Playwright browsers
+        id: playwright-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-${{ runner.arch }}-${{ steps.playwright-version.outputs.version }}
+
+      - name: Install Playwright Chromium and system dependencies
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: npx playwright install --with-deps chromium
+
+      - name: Install Playwright system dependencies
+        if: steps.playwright-cache.outputs.cache-hit == 'true'
+        run: npx playwright install-deps chromium
+
+      - name: Run Playwright E2E tests
+        id: e2e
+        run: npm run test:e2e
+
+      - name: Upload Playwright failure artifacts
+        if: failure() && steps.e2e.outcome == 'failure'
+        uses: actions/upload-artifact@v7
+        with:
+          name: playwright-report
+          path: |
+            playwright-report/
+            test-results/
+          if-no-files-found: ignore
+          retention-days: 14
+
       - name: Deploy to Firebase Hosting Preview Channel
         uses: FirebaseExtended/action-hosting-deploy@v0
         id: firebase_deploy
