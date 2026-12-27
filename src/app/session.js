@@ -1,6 +1,7 @@
 import { initOAuthClient } from '../auth.js';
 import { syncCache } from '../cache.js';
 import { describeScopes, getMissingScopes, hasLegacyBroadScopes } from '../scopes.js';
+import { clearFailedAvatarUrls } from './avatar.js';
 import {
   appLoadingSection,
   authSection,
@@ -280,6 +281,7 @@ async function handleLogout() {
   state.missingScopes = [];
   renderReauthBanner();
   setFollowings([]);
+  clearFailedAvatarUrls();
   state.selectedDids.clear();
   clearLockedDids();
   invalidateTableCache();

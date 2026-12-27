@@ -1,4 +1,5 @@
 import { escapeHTML, prepareFollowing, sanitizeUrl } from '../scoring.js';
+import { resolveAvatarUrl } from './avatar.js';
 import { hoverCard, tableBody } from './dom.js';
 import { formatCount, formatMutualsCount, formatRelativeDate } from './format.js';
 import { atprotoApi, getFollowing, state } from './state.js';
@@ -115,9 +116,7 @@ function positionHoverCard(anchorEl) {
 }
 
 function renderHoverCardHTML(item, isHydrating = false) {
-  const defaultAvatar =
-    "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='36' height='36' viewBox='0 0 24 24' fill='%23cbd5e1'><circle cx='12' cy='12' r='12'/></svg>";
-  const avatarSrc = item.avatar ? sanitizeUrl(item.avatar, defaultAvatar) : defaultAvatar;
+  const avatarSrc = resolveAvatarUrl(item.avatar);
   const safeName = escapeHTML(item.displayName || item.handle);
   const safeHandle = escapeHTML(item.handle);
   const profileUrl = `https://bsky.app/profile/${encodeURIComponent(item.handle)}`;
@@ -150,8 +149,8 @@ function renderHoverCardHTML(item, isHydrating = false) {
     const avatarsHTML = mutualsList
       .slice(0, 4)
       .map((m) => {
-        const mAvatar = m.avatar ? sanitizeUrl(m.avatar, defaultAvatar) : defaultAvatar;
-        return `<img src="${mAvatar}" alt="${escapeHTML(m.handle)}" loading="lazy">`;
+        const mAvatar = resolveAvatarUrl(m.avatar);
+        return `<img src="${mAvatar}" alt="${escapeHTML(m.handle)}" width="18" height="18" loading="lazy" data-avatar-fallback>`;
       })
       .join('');
 
@@ -254,7 +253,7 @@ function renderHoverCardHTML(item, isHydrating = false) {
 
   return `
     <div class="hover-card-header">
-      <img class="hover-card-avatar" src="${avatarSrc}" alt="" width="38" height="38">
+      <img class="hover-card-avatar" src="${avatarSrc}" alt="" width="38" height="38" data-avatar-fallback>
       <div class="hover-card-identity">
         <div class="hover-card-name-row">
           <a href="${profileUrl}" target="_blank" rel="noopener noreferrer" class="hover-card-name">${safeName}</a>

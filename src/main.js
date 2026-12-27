@@ -1,5 +1,6 @@
 import 'actor-typeahead';
 import { setupActionListeners } from './app/actions.js';
+import { setupAvatarFallbackListeners } from './app/avatar.js';
 import { initializeStateFromDOM, setupConfigListeners } from './app/config-panel.js';
 import { loginError } from './app/dom.js';
 import { setupPreviewListeners } from './app/preview.js';
@@ -29,6 +30,7 @@ window.addEventListener('DOMContentLoaded', async () => {
   }
 
   initializeStateFromDOM();
+  setupAvatarFallbackListeners();
   setupSessionListeners();
   setupConfigListeners();
   setupSyncListeners();
