@@ -145,6 +145,36 @@ test('unfollowed filter toggles visibility of unfollowed accounts', async ({ pag
   await expect(unfollowedRow).toBeVisible();
 });
 
+test('locked filter immediately hides newly locked accounts and restores them when re-enabled', async ({
+  page,
+}) => {
+  const firstRow = page.locator('#table-body tr').first();
+  const did = await firstRow.getAttribute('data-did');
+
+  if (page.viewportSize().width <= 1100) {
+    await page.locator('#config-toggle').click();
+  }
+  const lockedFilter = page.locator('#filter-locked');
+  await lockedFilter.uncheck();
+  if (page.viewportSize().width <= 1100) {
+    await page.keyboard.press('Escape');
+  }
+
+  const targetRow = page.locator(`#table-body tr[data-did="${did}"]`);
+  await targetRow.locator('.lock-toggle-btn').click();
+  await expect(targetRow).toBeHidden();
+
+  if (page.viewportSize().width <= 1100) {
+    await page.locator('#config-toggle').click();
+  }
+  await lockedFilter.check();
+  if (page.viewportSize().width <= 1100) {
+    await page.keyboard.press('Escape');
+  }
+  await expect(targetRow).toBeVisible();
+  await expect(targetRow).toHaveClass(/locked-row/);
+});
+
 test('grouped row controls live in .col-checkbox and keyboard triage shortcuts work end-to-end', async ({
   page,
 }) => {

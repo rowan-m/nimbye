@@ -1,6 +1,52 @@
 import { defaultFilters, defaultWeights } from '../criteria.js';
 import { defaultParams, prepareFollowing } from '../scoring.js';
 
+class TrackedSet extends Set {
+  #onChange;
+
+  constructor(iterable, onChange) {
+    super();
+    if (iterable != null) {
+      for (const value of iterable) {
+        super.add(value);
+      }
+    }
+    this.#onChange = onChange;
+  }
+
+  add(value) {
+    const had = this.has(value);
+    super.add(value);
+    if (!had) this.#onChange();
+    return this;
+  }
+
+  delete(value) {
+    const deleted = super.delete(value);
+    if (deleted) this.#onChange();
+    return deleted;
+  }
+
+  clear() {
+    if (this.size === 0) return;
+    super.clear();
+    this.#onChange();
+  }
+}
+
+let lockedDidsSet;
+
+function createLockedDidsSet(iterable) {
+  const set = new TrackedSet(iterable, () => {
+    if (set === lockedDidsSet) {
+      state.lockedRev++;
+    }
+  });
+  return set;
+}
+
+lockedDidsSet = createLockedDidsSet();
+
 // Application State
 export const state = {
   user: null, // { loggedIn: false } or { loggedIn: true, did, handle }
@@ -15,7 +61,14 @@ export const state = {
   followings: [], // Raw followings from backend
   followingsByDid: new Map(), // O(1) lookup by DID
   selectedDids: new Set(), // DIDs marked for unfollowing
-  lockedDids: new Set(), // DIDs protected from Select All and unfollowing
+  lockedRev: 0, // Monotonic revision bumped on every lockedDids mutation or replacement
+  get lockedDids() {
+    return lockedDidsSet;
+  },
+  set lockedDids(value) {
+    lockedDidsSet = createLockedDidsSet(value);
+    state.lockedRev++;
+  },
   activeDid: null, // Active row cursor for keyboard navigation
   activeRowIndex: 0, // Fallback row index when activeDid is hidden by a filter
   lastSelectedDid: null, // Anchor DID for Shift+Click / Shift+Up/Down range selection
@@ -44,6 +97,24 @@ export function setFollowings(list = []) {
 
 export function getFollowing(did) {
   return state.followingsByDid.get(did);
+}
+
+export function setLockedDids(dids = []) {
+  state.lockedDids = dids;
+}
+
+export function clearLockedDids() {
+  state.lockedDids.clear();
+}
+
+export function toggleLockedDid(did) {
+  if (!did) return false;
+  if (state.lockedDids.has(did)) {
+    state.lockedDids.delete(did);
+    return false;
+  }
+  state.lockedDids.add(did);
+  return true;
 }
 
 // @atproto/api is ~80% of the bundle and only needed once signed in, so it's loaded on demand.

@@ -16,6 +16,7 @@ import {
 } from './dom.js';
 import {
   atprotoApi,
+  clearLockedDids,
   isLikelySignedIn,
   loadAtprotoApi,
   setFollowings,
@@ -23,6 +24,7 @@ import {
   state,
 } from './state.js';
 import { checkSyncStatus, triggerSync } from './sync-ui.js';
+import { invalidateTableCache } from './table-cache.js';
 
 // Sessions authorised before the app added a scope keep their original grant until the
 // user signs in again, so check what was granted and prompt if anything is missing.
@@ -279,7 +281,8 @@ async function handleLogout() {
   renderReauthBanner();
   setFollowings([]);
   state.selectedDids.clear();
-  state.lockedDids.clear();
+  clearLockedDids();
+  invalidateTableCache();
   showAuthSection();
 }
 
