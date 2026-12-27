@@ -48,6 +48,6 @@ export default [
     },
   },
   {
-    ignores: ['dist/**', 'node_modules/**', 'cache/**'],
+    ignores: ['dist/**', 'node_modules/**', 'cache/**', 'playwright-report/**', 'test-results/**'],
   },
 ];
