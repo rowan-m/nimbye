@@ -12,20 +12,68 @@ function productionHeaders() {
   return Object.fromEntries((rule?.headers ?? []).map(({ key, value }) => [key, value]));
 }
 
-// Origin the production build is served from. PR preview deploys rewrite this origin in
-// the generated file to the preview channel's URL.
-const SITE_ORIGIN = process.env.SITE_ORIGIN || 'https://nimbye.web.app';
+export const DEFAULT_SITE_ORIGIN = 'https://nimbye.web.app';
+
+function hasControlChar(value) {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+/**
+ * Resolves and validates the origin used to generate `oauth-client-metadata.json`.
+ * PR preview deploys pass the preview channel URL via `SITE_ORIGIN` at build time.
+ */
+export function resolveSiteOrigin(rawOrigin) {
+  if (rawOrigin == null) return DEFAULT_SITE_ORIGIN;
+
+  if (hasControlChar(rawOrigin)) {
+    throw new Error(`Invalid SITE_ORIGIN: "${rawOrigin}"`);
+  }
+
+  const trimmed = rawOrigin.trim();
+  if (!trimmed) return DEFAULT_SITE_ORIGIN;
+
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid SITE_ORIGIN: "${trimmed}"`);
+  }
+
+  if (
+    parsed.protocol !== 'https:' ||
+    parsed.href !== `${parsed.origin}/` ||
+    parsed.username ||
+    parsed.password ||
+    trimmed.includes('@') ||
+    trimmed.includes('?') ||
+    trimmed.includes('#')
+  ) {
+    throw new Error(
+      `SITE_ORIGIN must be an HTTPS origin without a path, query, or fragment: "${trimmed}"`,
+    );
+  }
+
+  return parsed.origin;
+}
 
 /** Emits oauth-client-metadata.json from the same source the OAuth client uses at runtime. */
-function clientMetadataPlugin() {
+export function clientMetadataPlugin(rawOrigin) {
+  let siteOrigin = DEFAULT_SITE_ORIGIN;
   return {
     name: 'nimbye-client-metadata',
     apply: 'build',
+    buildStart() {
+      siteOrigin = resolveSiteOrigin(rawOrigin ?? process.env.SITE_ORIGIN);
+    },
     generateBundle() {
       this.emitFile({
         type: 'asset',
         fileName: 'oauth-client-metadata.json',
-        source: JSON.stringify(buildClientMetadata(SITE_ORIGIN), null, 2) + '\n',
+        source: JSON.stringify(buildClientMetadata(siteOrigin), null, 2) + '\n',
       });
     },
   };
