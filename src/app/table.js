@@ -2,7 +2,6 @@ import { syncCache } from '../cache.js';
 import { negativeBadges, SCAN_LIMIT_LABEL } from '../criteria.js';
 import {
   escapeHTML,
-  filterAndSortFollowings,
   isAccountIncomplete,
   sanitizeUrl,
   truncateText,
@@ -30,7 +29,10 @@ import {
 } from './dom.js';
 import { formatCount, formatMutualsCount, formatRelativeDate } from './format.js';
 import { syncOpenPreview, togglePreviewForItem } from './preview.js';
-import { getFollowing, state } from './state.js';
+import { getFollowing, state, toggleLockedDid } from './state.js';
+import { getFilteredAndSortedList, invalidateTableCache } from './table-cache.js';
+
+export { getFilteredAndSortedList, invalidateTableCache };
 
 const FOCUSABLE_ROW_SELECTORS = [
   '.row-checkbox',
@@ -40,30 +42,6 @@ const FOCUSABLE_ROW_SELECTORS = [
   '.refollow-single-btn',
   '.profile-link',
 ];
-
-let tableCacheRev = 0;
-let cachedListKey = null;
-let cachedListFollowings = null;
-let cachedListResult = null;
-
-export function invalidateTableCache() {
-  tableCacheRev++;
-  cachedListKey = null;
-}
-
-function computeTableCacheKey() {
-  return JSON.stringify({
-    rev: tableCacheRev,
-    len: state.followings.length,
-    q: state.searchQuery,
-    col: state.sorting.col,
-    order: state.sorting.order,
-    weights: state.weights,
-    filters: state.filters,
-    params: state.params,
-    locked: Array.from(state.lockedDids),
-  });
-}
 
 function scrollToTop() {
   const reduceMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
@@ -112,10 +90,7 @@ function resolveOrInitActiveItem() {
 
 async function toggleLockForDid(did) {
   if (!did) return;
-  if (state.lockedDids.has(did)) {
-    state.lockedDids.delete(did);
-  } else {
-    state.lockedDids.add(did);
+  if (toggleLockedDid(did)) {
     state.selectedDids.delete(did);
   }
   if (state.user) {
@@ -444,17 +419,6 @@ export function setupTableListeners() {
       }
     });
   });
-}
-
-export function getFilteredAndSortedList() {
-  const key = computeTableCacheKey();
-  if (cachedListResult && cachedListFollowings === state.followings && cachedListKey === key) {
-    return cachedListResult;
-  }
-  cachedListFollowings = state.followings;
-  cachedListKey = key;
-  cachedListResult = filterAndSortFollowings(state.followings, state);
-  return cachedListResult;
 }
 
 export function getCurrentPageItems(list = getFilteredAndSortedList()) {

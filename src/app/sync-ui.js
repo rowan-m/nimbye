@@ -24,7 +24,7 @@ import {
 } from './dom.js';
 import { formatLastSynced } from './format.js';
 import { hideLoading } from './session.js';
-import { atprotoApi, setFollowings, state } from './state.js';
+import { atprotoApi, setFollowings, setLockedDids, state } from './state.js';
 import { invalidateTableCache, renderDashboard } from './table.js';
 
 // Tracks progress within the current step to estimate the time remaining.
@@ -47,7 +47,7 @@ export async function checkSyncStatus() {
   try {
     const cachedState = await syncCache.get(state.user.did);
     state.sync = cachedState;
-    state.lockedDids = new Set(await syncCache.getLockedDids(state.user.did));
+    setLockedDids(await syncCache.getLockedDids(state.user.did));
 
     renderLastSynced(cachedState);
 
@@ -167,7 +167,7 @@ export async function loadFollowings() {
     const cachedState = await syncCache.get(state.user.did);
     state.sync = cachedState;
     setFollowings(cachedState.followings || []);
-    state.lockedDids = new Set(await syncCache.getLockedDids(state.user.did));
+    setLockedDids(await syncCache.getLockedDids(state.user.did));
 
     // Hide progress, loader, and auth connection card, show dashboard
     hideLoading();
