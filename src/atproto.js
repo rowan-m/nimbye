@@ -586,6 +586,7 @@ async function enrichProfiles({
   await progress(0, totalTargets, 'Fetching profile statistics...', {
     step: syncStep('profiles'),
   });
+  const indexByDid = new Map(followingsList.map((f, idx) => [f.did, idx]));
   const batchSize = 25;
   for (let i = 0; i < totalTargets; i += batchSize) {
     checkAborted();
@@ -636,7 +637,13 @@ async function enrichProfiles({
       for (const f of batch) addUnknown(f, 'profile');
     }
 
-    await save({ followings: followingsList });
+    const dirtyIndices = [];
+    for (const f of batch) {
+      const idx = indexByDid.get(f.did);
+      if (idx !== undefined) dirtyIndices.push(idx);
+    }
+    syncCache.markFollowingsDirty(userDid, dirtyIndices);
+    await save({ followings: followingsList }, { dirtyIndices });
     if (onUpdate) onUpdate();
   }
 }
@@ -660,6 +667,12 @@ async function enrichActivityAndMutuals({
     step: syncStep('activity'),
   });
   if (onUpdate) onUpdate();
+
+  const indexByDid = new Map(followingsList.map((f, idx) => [f.did, idx]));
+  const markDirty = (f) => {
+    const idx = indexByDid.get(f?.did);
+    if (idx !== undefined) syncCache.markFollowingsDirty(userDid, [idx]);
+  };
 
   const feedConcurrency = 6;
   const mutualsConcurrency = 6;
@@ -697,6 +710,7 @@ async function enrichActivityAndMutuals({
         {
           followings: followingsList,
         },
+        { dirtyIndices: [] },
       );
       if (onUpdate) onUpdate();
     }
@@ -708,7 +722,10 @@ async function enrichActivityAndMutuals({
       const idx = feedIndex++;
       const f = feedTargets[idx];
       if (!f || f.criteria.isDeleted) {
-        if (f) removeUnknown(f, 'activity');
+        if (f) {
+          removeUnknown(f, 'activity');
+          markDirty(f);
+        }
         feedProcessed++;
         await updateActivityProgress();
         continue;
@@ -755,6 +772,7 @@ async function enrichActivityAndMutuals({
         applyActorError(f, err);
       }
 
+      markDirty(f);
       feedProcessed++;
       await updateActivityProgress();
     }
@@ -801,6 +819,7 @@ async function enrichActivityAndMutuals({
           displayName: m.displayName || m.handle,
           avatar: m.avatar || '',
         }));
+        markDirty(f);
       } catch (err) {
         if (isCancel(err)) throw err;
         console.warn(
@@ -849,9 +868,9 @@ async function runSync(agent, userDid, onUpdate, signal) {
   const checkAborted = () => {
     if (signal.aborted) throw signal.reason ?? new DOMException('Sync cancelled', 'AbortError');
   };
-  const save = async (data) => {
+  const save = async (data, options) => {
     checkAborted();
-    return syncCache.set(userDid, data);
+    return syncCache.set(userDid, data, options);
   };
   const progress = async (...args) => {
     checkAborted();
@@ -1102,12 +1121,18 @@ async function runSync(agent, userDid, onUpdate, signal) {
       progress,
     });
 
-    await progress(totalFollows, totalFollows, 'Analysis completed successfully.', {
-      status: 'completed',
-      completedAt: Date.now(),
-      followings: followingsList,
-      mutualsSkipped,
-    });
+    await progress(
+      totalFollows,
+      totalFollows,
+      'Analysis completed successfully.',
+      {
+        status: 'completed',
+        completedAt: Date.now(),
+        followings: followingsList,
+        mutualsSkipped,
+      },
+      { dirtyIndices: [] },
+    );
     await syncCache.flush(userDid);
     if (onUpdate) onUpdate();
   } catch (err) {
@@ -1135,9 +1160,9 @@ async function runIncompleteSync(agent, userDid, onUpdate, signal) {
   const checkAborted = () => {
     if (signal.aborted) throw signal.reason ?? new DOMException('Sync cancelled', 'AbortError');
   };
-  const save = async (data) => {
+  const save = async (data, options) => {
     checkAborted();
-    return syncCache.set(userDid, data);
+    return syncCache.set(userDid, data, options);
   };
   const progress = async (...args) => {
     checkAborted();
@@ -1286,6 +1311,7 @@ async function runIncompleteSync(agent, userDid, onUpdate, signal) {
         followings: followingsList,
         mutualsSkipped,
       },
+      { dirtyIndices: [] },
     );
     await syncCache.flush(userDid);
     if (onUpdate) onUpdate();
@@ -1400,7 +1426,7 @@ export async function batchUnfollow(agent, userDid, targetDids, onUpdate) {
     }
   }
 
-  await syncCache.set(userDid, { followings: cached.followings });
+  await syncCache.set(userDid, { followings: cached.followings }, { dirtyDids: results.success });
   await syncCache.flush(userDid);
   if (onUpdate) onUpdate();
 
@@ -1485,7 +1511,11 @@ export async function batchFollow(agent, userDid, targetDids, onUpdate) {
     }
   }
 
-  await syncCache.set(userDid, { followings: cached.followings });
+  await syncCache.set(
+    userDid,
+    { followings: cached.followings },
+    { dirtyDids: results.success.map((item) => item.did) },
+  );
   await syncCache.flush(userDid);
   if (onUpdate) onUpdate();
 
@@ -1510,7 +1540,7 @@ export async function followUser(agent, userDid, targetDid, onUpdate) {
   });
   f.followingUri = response.uri;
 
-  await syncCache.set(userDid, { followings: cached.followings });
+  await syncCache.set(userDid, { followings: cached.followings }, { dirtyDids: [targetDid] });
   await syncCache.flush(userDid);
   if (onUpdate) onUpdate();
 
@@ -1578,7 +1608,7 @@ export async function fetchAccountPreview(agent, userDid, targetDid) {
       target.criteria.mutualsCount = mutualsCount;
       target.criteria.hasMoreMutuals = hasMoreMutuals;
     }
-    await syncCache.set(userDid, { followings: cached.followings });
+    await syncCache.set(userDid, { followings: cached.followings }, { dirtyDids: [targetDid] });
   }
 
   return { description, preview: { mutuals, lastPost }, mutualsCount, hasMoreMutuals };
