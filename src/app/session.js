@@ -39,43 +39,38 @@ export function setupSessionListeners() {
     }
   });
 
-  // <actor-typeahead> unconditionally calls preventDefault() on Enter, even when no menu
-  // item is highlighted (e.g. pressing Enter a second time after picking a handle). Detect
-  // whether its keydown handler wrote to loginHandle.value; if not, submit the form.
-  let typeaheadSelectedOnEnter = false;
-  const valueDesc =
-    loginHandle && Object.getOwnPropertyDescriptor(Object.getPrototypeOf(loginHandle), 'value');
-  if (loginHandle && valueDesc?.get && valueDesc?.set) {
-    Object.defineProperty(loginHandle, 'value', {
-      configurable: true,
-      get() {
-        return valueDesc.get.call(this);
+  // <actor-typeahead> uses a closed shadow root with no selection events and unconditionally
+  // calls preventDefault() on Enter even when no menu item is highlighted. Snapshot the input
+  // value before the component handles Enter; if the event was cancelled without changing the
+  // value, submit the form.
+  if (loginHandle) {
+    let valueBeforeEnter = null;
+    loginForm.addEventListener(
+      'keydown',
+      (e) => {
+        if (e.key === 'Enter' && e.target === loginHandle) {
+          valueBeforeEnter = loginHandle.value;
+        }
       },
-      set(v) {
-        typeaheadSelectedOnEnter = true;
-        valueDesc.set.call(this, v);
-      },
+      true,
+    );
+    loginForm.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' || e.target !== loginHandle) return;
+      const unchanged = loginHandle.value === valueBeforeEnter;
+      valueBeforeEnter = null;
+      if (
+        !e.isComposing &&
+        !e.repeat &&
+        !e.altKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        e.defaultPrevented &&
+        unchanged
+      ) {
+        loginForm.requestSubmit();
+      }
     });
   }
-  loginForm.addEventListener(
-    'keydown',
-    (e) => {
-      if (e.key === 'Enter' && e.target === loginHandle) {
-        typeaheadSelectedOnEnter = false;
-      }
-    },
-    true,
-  );
-  loginForm.addEventListener('keydown', (e) => {
-    if (
-      e.key === 'Enter' &&
-      e.target === loginHandle &&
-      !e.isComposing &&
-      !typeaheadSelectedOnEnter
-    ) {
-      loginForm.requestSubmit();
-    }
-  });
 }
 
 export async function checkSession() {
