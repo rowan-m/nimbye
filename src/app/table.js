@@ -8,6 +8,7 @@ import {
   UNKNOWN_SOURCE_LABELS,
 } from '../scoring.js';
 import { executeUnfollow, handleRefollow, triggerUndoAction } from './actions.js';
+import { resolveAvatarUrl } from './avatar.js';
 import { getSoloFilterKey, toggleSoloFilter } from './config-panel.js';
 import {
   batchUnfollowBtn,
@@ -603,9 +604,7 @@ export function renderDashboard(resetSelection = false) {
       if (item.score >= 4) scoreClass = 'score-low';
       else if (item.score >= 2) scoreClass = 'score-mid';
 
-      const defaultAvatar =
-        "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='36' height='36' viewBox='0 0 24 24' fill='%23cbd5e1'><circle cx='12' cy='12' r='12'/></svg>";
-      const avatarSrc = item.avatar ? sanitizeUrl(item.avatar, defaultAvatar) : defaultAvatar;
+      const avatarSrc = resolveAvatarUrl(item.avatar);
       const safeDid = escapeHTML(item.did);
       const safeHandle = escapeHTML(item.handle);
       const safeLabelName = escapeHTML(item.displayName || item.handle);
@@ -722,7 +721,7 @@ export function renderDashboard(resetSelection = false) {
         <td class="col-profile">
           <div class="profile-cell">
             <a href="https://bsky.app/profile/${encodeURIComponent(item.handle)}" target="_blank" rel="noopener noreferrer" class="profile-link">
-              <img class="avatar" src="${avatarSrc}" alt="" width="26" height="26" loading="lazy">
+              <img class="avatar" src="${avatarSrc}" alt="" width="26" height="26" loading="lazy" data-avatar-fallback>
               <div class="profile-info">
                 <span class="display-name">${displayNameHTML}</span>
                 <span class="handle">${handleHTML}</span>

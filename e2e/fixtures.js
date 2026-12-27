@@ -126,9 +126,9 @@ export async function mockSignedInApp(
   page,
   { count = 40, grantedScope = OAUTH_SCOPE, syncState = null, patches = {} } = {},
 ) {
-  // patches: { [index]: { criteria: {...} } } merged into individual fixture accounts.
+  // patches: { [index]: { avatar, description, preview, criteria: {...} } } merged into accounts.
   const followings = makeFollowings(count).map((f, i) =>
-    patches[i] ? { ...f, criteria: { ...f.criteria, ...patches[i].criteria } } : f,
+    patches[i] ? { ...f, ...patches[i], criteria: { ...f.criteria, ...patches[i].criteria } } : f,
   );
   await page.route(
     (url) => url.pathname === '/src/auth.js',

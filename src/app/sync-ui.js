@@ -1,4 +1,5 @@
 import { syncCache } from '../cache.js';
+import { clearFailedAvatarUrls } from './avatar.js';
 import {
   authSection,
   cancelSyncBtn,
@@ -86,6 +87,7 @@ export async function triggerSync() {
   if (retryIncompleteBtn) retryIncompleteBtn.disabled = true;
   state.selectedDids.clear();
   selectAllCheckbox.checked = false;
+  clearFailedAvatarUrls();
   etaSample = null;
 
   // Replaces (and waits for) any run already going in this tab; see startBackgroundSync.
@@ -99,6 +101,7 @@ export async function triggerIncompleteSync() {
   if (retryIncompleteBtn) retryIncompleteBtn.disabled = true;
   state.selectedDids.clear();
   selectAllCheckbox.checked = false;
+  clearFailedAvatarUrls();
   etaSample = null;
 
   atprotoApi.retryIncompleteSync(state.agent, state.user.did, onSyncUpdate);
